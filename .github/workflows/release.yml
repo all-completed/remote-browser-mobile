@@ -57,7 +57,7 @@ jobs:
           packages: platform-tools   # legacy 'tools' is gone; see build.yml
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: npm
 
       - name: Install deps + build web + cap sync
