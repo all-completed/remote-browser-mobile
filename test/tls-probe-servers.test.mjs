@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startServer, HYBRID } from '../scripts/tls-probe/servers.mjs';
-import { makeCerts } from '../scripts/tls-probe/certs.mjs';
+import { makeCerts, HOST } from '../scripts/tls-probe/certs.mjs';
 
 let dir, certs, ca, hybrid, classical;
 before(async () => {
@@ -20,13 +20,13 @@ after(() => { hybrid.close(); classical.close(); rmSync(dir, { recursive: true, 
 
 const get = (port, opts = {}) => new Promise((resolve, reject) => {
   let body = '';
-  const s = tls.connect({ port, host: '127.0.0.1', servername: 'localhost', ca, ...opts }, () => s.write('GET / HTTP/1.1\r\nHost: localhost\r\n\r\n'));
+  const s = tls.connect({ port, host: '127.0.0.1', servername: HOST, ca, ...opts }, () => s.write(`GET / HTTP/1.1\r\nHost: ${HOST}\r\n\r\n`));
   s.on('data', (d) => { body += d; }).on('end', () => resolve(body)).on('error', reject);
 });
 
 test('hybrid client + hybrid server is recorded as X25519MLKEM768', async () => {
   assert.match(await get(hybrid.port, { ecdhCurve: `${HYBRID}:X25519` }), /200 OK/);
-  assert.deepEqual(hybrid.records.at(-1), { sni: 'localhost', offered: [HYBRID, 'X25519'], group: HYBRID, tls: '1.3', retried: false });
+  assert.deepEqual(hybrid.records.at(-1), { sni: HOST, offered: [HYBRID, 'X25519'], group: HYBRID, tls: '1.3', retried: false });
 });
 
 test('classical client on the hybrid server is recorded as classical', async () => {

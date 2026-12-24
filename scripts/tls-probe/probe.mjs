@@ -9,7 +9,8 @@
 //
 // The emulator must allow `adb root` (a google_apis image, not google_apis_playstore): the
 // probe adds its throwaway CA to the emulator's SYSTEM store, because the app rightly trusts
-// nothing else. The APK is not modified. Never run this against a personal phone.
+// nothing else, and the servers' name to its hosts file. The APK is not modified. Never run
+// this against a personal phone.
 //
 // With --upgrade-from, the old release is measured first (for the record; it cannot fail the
 // probe), then updated in place, and values it stored must survive.
@@ -20,7 +21,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { startServer, HYBRID } from './servers.mjs';
-import { makeCerts } from './certs.mjs';
+import { makeCerts, HOST } from './certs.mjs';
 
 const APP = 'com.allcompleted.rbkeeper';
 // Chromium turned X25519MLKEM768 on by default on Android in 133 (chromium commit ed1a8b05;
@@ -72,12 +73,26 @@ async function trustCa({ caPem, caHash }) {
     chcon $LABEL $T $T/*`);
 }
 
+/** Make HOST mean the emulator itself, where `adb reverse` leads to our servers. */
+async function nameServers() {
+  sh(`set -e
+    H=/system/etc/hosts; T=/data/local/tmp/probe-hosts
+    LABEL=$(ls -Z $H | grep -o 'u:object_r:[^ ]*')
+    if ! grep -q ${HOST} $H; then
+      { cat $H; echo; echo '127.0.0.1 ${HOST}'; } > $T
+      chown root:root $T; chmod 644 $T; chcon $LABEL $T
+      /system/bin/mount -o bind $T $H
+    fi`);
+  // Also waits for the network: right after boot, name lookups can still fail.
+  await until(`the emulator to resolve ${HOST}`, 60_000, () => sh(`ping -c 1 -W 5 ${HOST}`).includes('(127.0.0.1)'));
+}
+
 /**
  * Android 14+ reads the store from the conscrypt APEX, whose mounts are private to each process,
  * so the copy with our CA is mounted inside the app's own mount namespace after every start.
  * /system/etc/security/cacerts stays untouched on purpose: Chromium counts a CA found there as
- * a public one, and since WebView 126 refuses public certificates for "localhost"
- * (net/cert/cert_verify_proc.cc, ERR_CERT_NON_UNIQUE_NAME).
+ * a public one, and since WebView 126 refuses public certificates for names
+ * that cannot be public, like ours (net/cert/cert_verify_proc.cc, ERR_CERT_NON_UNIQUE_NAME).
  */
 function trustCaInApp(pid) {
   sh(`set -e
@@ -103,11 +118,10 @@ async function openApp() {
   });
   const ws = new WebSocket(`ws://127.0.0.1:19222/devtools/page/${page.id}`);
   await new Promise((ok, bad) => { ws.onopen = ok; ws.onerror = () => bad(new NoAnswer('DevTools refused the connection')); });
-  let id = 0, netError = null;
+  let id = 0;
   const pending = new Map();
   ws.onmessage = (e) => {
     const m = JSON.parse(e.data);
-    if (m.method === 'Log.entryAdded') netError = m.params.entry.text.match(/net::ERR_\w+/)?.[0] ?? netError;
     pending.get(m.id)?.(m);
     pending.delete(m.id);
   };
@@ -122,15 +136,9 @@ async function openApp() {
     ws.send(JSON.stringify({ id: n, method, params }));
   });
   const evaluate = (expression, ms = 45_000) => send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, ms);
-  const app = {
-    evaluate,
-    close: () => ws.close(),
-    /** The last network error the WebView logged since the previous call, or null. */
-    takeNetError: () => { const e = netError; netError = null; return e; },
-  };
+  const app = { evaluate, close: () => ws.close() };
   try {
     await until('the Capacitor bridge', 60_000, () => evaluate("!!(window.Capacitor && Capacitor.nativePromise && document.readyState === 'complete')", 10_000));
-    await send('Log.enable', {}, 10_000);
   } catch (e) {
     app.close();
     throw e;
@@ -162,11 +170,11 @@ const native = (plugin, method, options) => `Capacitor.nativePromise(${JSON.stri
 // Both return 'ok' or 'refused: <why>'.
 const PATHS = {
   // What CapacitorHttp.request does on Android (src/lib/vault.ts, history.ts, enroll.ts, ...).
-  'native HTTP': (port) => native('CapacitorHttp', 'request', { method: 'POST', url: `https://localhost:${port}/`, headers: { 'Content-Type': 'application/json' }, data: { probe: 1 }, connectTimeout: 20000, readTimeout: 20000 })
+  'native HTTP': (port) => native('CapacitorHttp', 'request', { method: 'POST', url: `https://${HOST}:${port}/`, headers: { 'Content-Type': 'application/json' }, data: { probe: 1 }, connectTimeout: 20000, readTimeout: 20000 })
     + `.then(function (r) { return r.status === 200 && JSON.stringify(r.data).indexOf('ok') > 0 ? 'ok' : 'refused: HTTP ' + r.status; }, function (e) { return 'refused: ' + (e.message || e); })`,
   // What src/lib/keeperClient.ts does.
   WebSocket: (port) => `new Promise(function (done) {
-    var ws = new WebSocket('wss://localhost:${port}/', ['bearer', 'probe']);
+    var ws = new WebSocket('wss://${HOST}:${port}/', ['bearer', 'probe']);
     setTimeout(function () { done('refused: timeout'); }, 20000);
     ws.onmessage = function (m) { done(m.data === 'probe-ok' ? 'ok' : 'refused: ' + m.data); ws.close(); };
     ws.onclose = function (e) { done('refused: close ' + e.code); };
@@ -181,8 +189,13 @@ function report(text) {
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, text + '\n');
 }
 
+/** Tag-filtered: only crashes, our own fallback warning and the WebView's errors. */
+function printDeviceLog() {
+  try { console.error(adb('logcat', '-d', '-t', '200', 'AndroidRuntime:E', 'KeeperApp:W', 'chromium:E', '*:S')); } catch { /* no device */ }
+}
+
 /** Make every kind of connection to every server; print the table; return what is wrong. */
-async function measure({ evaluate, takeNetError }, servers, anyGroup) {
+async function measure({ evaluate }, servers, anyGroup) {
   const rows = [], bad = [];
   const chrome = Number((await evaluate('navigator.userAgent')).match(/Chrome\/(\d+)/)?.[1] || 0);
   const api = Number(sh('getprop ro.build.version.sdk'));
@@ -191,11 +204,7 @@ async function measure({ evaluate, takeNetError }, servers, anyGroup) {
   for (const [path, js] of Object.entries(PATHS)) {
     for (const [name, server] of Object.entries(servers)) {
       const before = server.records.length;
-      takeNetError();
-      let outcome = await evaluate(js(server.port));
-      // WebSocket itself only ever says "close 1006"; the reason is in the WebView's log.
-      const why = path === 'WebSocket' && outcome !== 'ok' && takeNetError();
-      if (why) outcome += ` ${why}`;
+      const outcome = await evaluate(js(server.port));
       const seen = server.records.slice(before);
       const last = seen.at(-1);
       rows.push([path, name, last?.group ?? '-', last?.tls ?? '-', outcome.replace(/[\s|]+/g, ' ').slice(0, 120)]);
@@ -207,9 +216,9 @@ async function measure({ evaluate, takeNetError }, servers, anyGroup) {
       }
       if (outcome !== 'ok') { fail(outcome); continue; }
       // Below, only what this build decides. Android's own client is used by older releases, and
-      // by this one before Android 8; up to Android 9 it sends no SNI for the name "localhost".
+      // by this one before Android 8.
       if (anyGroup || (path === 'native HTTP' && api < NATIVE_HYBRID_SINCE_API)) continue;
-      if (last.sni !== 'localhost') fail(`SNI was ${last.sni}`);
+      if (last.sni !== HOST) fail(`SNI was ${last.sni}`);
       if (name !== 'hybrid' || (path === 'WebSocket' && chrome < WEBVIEW_HYBRID_SINCE)) continue;
       if (seen.some((c) => c.group !== HYBRID)) fail(`negotiated ${seen.map((c) => c.group)} instead of ${HYBRID}`);
     }
@@ -229,6 +238,7 @@ try {
   servers['unknown CA'] = await startServer({ ...certs.untrusted, groups: `${HYBRID}:X25519:P-256` });
   servers['wrong host'] = await startServer({ ...certs.wrongHost, groups: `${HYBRID}:X25519:P-256` });
   await trustCa(certs);
+  await nameServers();
   for (const s of Object.values(servers)) adb('reverse', `tcp:${s.port}`, `tcp:${s.port}`);
 
   if (args['upgrade-from']) {
@@ -252,14 +262,14 @@ try {
   }
   failures.push(...await withApp((app) => measure(app, servers, args.measure)));
 } catch (e) {
-  // Tag-filtered, so nothing but crashes and our own fallback warning is printed.
-  try { console.error(adb('logcat', '-d', '-t', '200', 'AndroidRuntime:E', 'KeeperApp:W', 'chromium:E', '*:S')); } catch { /* no device */ }
+  printDeviceLog();
   throw e;
 } finally {
   for (const s of Object.values(servers)) s.close();
   rmSync(dir, { recursive: true, force: true });
 }
 if (failures.length) {
+  printDeviceLog(); // a refused WebSocket only says "close 1006"; the WebView logs why
   console.error(failures.join('\n'));
   process.exitCode = 1;
 }

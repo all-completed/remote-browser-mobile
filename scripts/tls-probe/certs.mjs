@@ -3,6 +3,11 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+// The servers' name. Not "localhost": Android 17 trusts no CA at all for that name (its built-in
+// config for localhost lists none: NetworkSecurityConfig.getLocalhostBuilder in the platform's
+// Conscrypt), so even a good certificate is refused there, in native HTTP and in the WebView.
+export const HOST = 'keeper-probe.test';
+
 const openssl = (...args) => execFileSync('openssl', args, { stdio: ['ignore', 'pipe', 'pipe'] }).toString();
 
 function makeCa(dir, name) {
@@ -28,8 +33,8 @@ export function makeCerts(dir) {
     caPem: ca.pem,
     // Android names the files of its system store by this hash.
     caHash: openssl('x509', '-noout', '-subject_hash_old', '-in', ca.pem).trim(),
-    trusted: makeLeaf(dir, 'trusted', ca, 'localhost'),
+    trusted: makeLeaf(dir, 'trusted', ca, HOST),
     wrongHost: makeLeaf(dir, 'wrong-host', ca, 'wrong-host.example'),
-    untrusted: makeLeaf(dir, 'untrusted', stranger, 'localhost'),
+    untrusted: makeLeaf(dir, 'untrusted', stranger, HOST),
   };
 }
