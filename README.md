@@ -109,6 +109,10 @@ debug APK** on every push (ubuntu + JDK 17 + Android SDK → Vite build → `cap
 → `gradlew assembleDebug`) and uploads it as the `remote-browser-keeper-android`
 artifact. Doc-only pushes are skipped.
 
+The `tls-probe` job then runs that APK on emulators and fails if a connection loses the
+post-quantum key exchange, the classical fallback or its certificate checks (see
+[Post-quantum key exchange](#post-quantum-key-exchange-issue-22)).
+
 ### Install & auto-update on your phone (Obtainium)
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) additionally
@@ -205,6 +209,35 @@ least-recently-seen one at the cap (`device_tokens.py` `MAX_DEVICE_RECORDS`,
 `upsert_device`), so repeated revoke-and-re-enroll churn can age out an offline device's
 record. The client re-enrolls at most once per refusal and gives up after the second, so
 it cannot churn in a loop.
+
+## Post-quantum key exchange (issue #22)
+
+Connections prefer the hybrid group **X25519MLKEM768**, which protects traffic recorded today
+from being decrypted later with a quantum computer. If the server does not support the group,
+the connection falls back to a classical one and works as before.
+
+The app has two network paths, and each has its own TLS library:
+
+| Path | Used for | TLS library | Protected on |
+| --- | --- | --- | --- |
+| Native HTTP (`CapacitorHttp`) | vault, history, screenshots, connection check, enrolment | [Conscrypt](https://github.com/google/conscrypt), bundled with the app (`KeeperApp.java`) | **Android 8 (API 26) and newer** |
+| `WebSocket` | the Keeper connection: requests and filled values | the phone's Android System WebView | **WebView 133 and newer** (needs Android 8 or newer) |
+
+Not protected (these keep working, with classical key exchange):
+
+- **Android 5.1 – 7.1**, both paths. Android's HTTP client allows TLS 1.2 at most there, and the
+  hybrid group needs TLS 1.3. Chrome and WebView updates for these versions ended at 119.
+- **WebView 132 and older**, the WebSocket only. Updating *Android System WebView* (or Chrome,
+  if the phone uses it as its WebView) in the Play Store fixes this on Android 8 and newer.
+
+The bundled library only does the TLS handshake. Android still decides which certificates are
+trusted, and Android Keystore still encrypts the stored account key.
+
+`scripts/tls-probe/` checks all this: it installs an APK on an emulator, makes both kinds of
+connection from inside the app, and reads the negotiated group from the bytes on the wire.
+`build.yml` runs it on several Android versions for every push, next to the current release for
+comparison, and `release.yml` runs it on the exact APK before publishing it. The tables are in
+the run summaries.
 
 ## Status / out of scope (v1)
 

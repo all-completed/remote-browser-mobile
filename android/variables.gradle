@@ -13,6 +13,7 @@ ext {
     androidxJunitVersion = '1.1.5'
     androidxEspressoCoreVersion = '3.5.1'
     cordovaAndroidVersion = '10.1.1'
+    conscryptVersion = '2.10.0'
 
     // 16 KB page-size compatible native libs for @capacitor-mlkit/barcode-scanning.
     // The plugin defaults (CameraX 1.1.0, MLKit 17.2.0) ship .so files whose ELF LOAD
