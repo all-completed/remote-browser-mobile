@@ -80,6 +80,14 @@ jobs:
           cp android/app/build/outputs/apk/debug/app-debug.apk \
              out/remote-browser-keeper-${GITHUB_RUN_NUMBER}.apk
 
+      # The very APK that phones will install: no release without the post-quantum key
+      # exchange, the classical fallback and certificate checks (issue #22). build.yml runs
+      # the same probe on more Android versions.
+      - name: Probe the TLS groups of this APK
+        run: |
+          scripts/tls-probe/emulator.sh 36
+          node scripts/tls-probe/probe.mjs --apk out/remote-browser-keeper-${GITHUB_RUN_NUMBER}.apk
+
       - name: Publish a uniquely tagged GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

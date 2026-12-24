@@ -61,6 +61,9 @@ dependencies {
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation project(':capacitor-android')
+    // TLS for native HTTPS with the post-quantum group X25519MLKEM768, on by default since
+    // 2.7.0 (KeeperApp.java, issue #22). CI proves the group on the wire: scripts/tls-probe.
+    implementation "org.conscrypt:conscrypt-android:$conscryptVersion"
     testImplementation "junit:junit:$junitVersion"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"

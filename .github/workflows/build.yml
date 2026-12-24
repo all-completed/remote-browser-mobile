@@ -72,3 +72,40 @@ jobs:
           name: remote-browser-keeper-android
           if-no-files-found: error
           path: android/app/build/outputs/apk/debug/*.apk
+
+  # Runs the APK built above on real Android versions and reads the key-exchange group of its
+  # connections off the wire, so a dependency or Capacitor update cannot silently drop
+  # X25519MLKEM768 (issue #22). Also checks the classical fallback, that bad certificates are
+  # refused, and that an update over the current release keeps the stored values.
+  tls-probe:
+    name: tls-probe (android ${{ matrix.api }})
+    needs: android
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        api: ["24", "26", "34", "36", "37.0"]   # 26: the oldest with the hybrid group
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"   # the probe's servers need OpenSSL 3.5+
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: remote-browser-keeper-android
+
+      - name: Download the current release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download --repo "$GITHUB_REPOSITORY" --pattern '*.apk' --output release.apk
+
+      - name: Boot the emulator
+        run: scripts/tls-probe/emulator.sh ${{ matrix.api }}
+
+      - name: Probe the TLS groups
+        run: node scripts/tls-probe/probe.mjs --apk app-debug.apk --upgrade-from release.apk
