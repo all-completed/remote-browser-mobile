@@ -35,6 +35,9 @@ const { values: args } = parseArgs({
 });
 if (!args.apk) throw new Error('--apk is required');
 
+/** The app did not answer at all: a stuck emulator or a crash, not a result. */
+class NoAnswer extends Error {}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ADB = process.env.ANDROID_HOME ? join(process.env.ANDROID_HOME, 'platform-tools', 'adb') : 'adb';
 const adb = (...a) => execFileSync(ADB, a, { encoding: 'utf8', timeout: 180_000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -44,29 +47,42 @@ async function until(what, ms, fn) {
   for (const end = Date.now() + ms; Date.now() < end; await sleep(1000)) {
     try { const v = await fn(); if (v) return v; } catch (e) { last = e; }
   }
-  throw new Error(`timed out waiting for ${what}${last ? `: ${last.message}` : ''}`);
+  throw new NoAnswer(`timed out waiting for ${what}${last ? `: ${last.message}` : ''}`);
 }
 
+const APEX_CAS = '/apex/com.android.conscrypt/cacerts';
+const PROBE_CAS = '/data/local/tmp/probe-cas';
+let caFile; // the probe CA's file name in a system store
+
+/** Add the probe's CA to the emulator's system store (Android 14+: trustCaInApp finishes it). */
 async function trustCa({ caPem, caHash }) {
   adb('root');
   await sleep(2000);
   adb('wait-for-device');
   if (!/uid=0/.test(sh('id'))) throw new Error('adb root refused: use a google_apis image');
+  caFile = `${caHash}.0`;
   adb('push', caPem, '/data/local/tmp/probe-ca.pem');
-  // Android 14+ reads the store from the conscrypt APEX, and each app process gets its mounts
-  // from zygote, so the directory is mounted over in zygote's namespace as well.
   sh(`set -e
-    S=/system/etc/security/cacerts; A=/apex/com.android.conscrypt/cacerts; T=/data/local/tmp/probe-cas
-    rm -rf $T; mkdir -p $T
-    if [ -d $A ]; then cp $A/* $T/; else cp $S/* $T/; fi
-    mount -t tmpfs tmpfs $S
-    cp $T/* $S/; cp /data/local/tmp/probe-ca.pem $S/${caHash}.0
-    chown root:root $S/*; chmod 644 $S/*; chmod 755 $S
-    chcon u:object_r:system_file:s0 $S $S/*
-    if [ -d $A ]; then
-      mount -o bind $S $A || true
-      for p in $(pidof zygote64) $(pidof zygote); do nsenter --mount=/proc/$p/ns/mnt -- /system/bin/mount -o bind $S $A; done
-    fi`);
+    S=/system/etc/security/cacerts; T=${PROBE_CAS}
+    if [ -d ${APEX_CAS} ]; then S=${APEX_CAS}; fi
+    LABEL=$(ls -dZ $S | grep -o 'u:object_r:[^ ]*')
+    rm -rf $T; mkdir -p $T; cp $S/* $T/; cp /data/local/tmp/probe-ca.pem $T/${caFile}
+    if [ $S != ${APEX_CAS} ]; then mount -t tmpfs tmpfs $S; cp $T/* $S/; T=$S; fi
+    chown root:root $T $T/*; chmod 644 $T/*; chmod 755 $T
+    chcon $LABEL $T $T/*`);
+}
+
+/**
+ * Android 14+ reads the store from the conscrypt APEX, whose mounts are private to each process,
+ * so the copy with our CA is mounted inside the app's own mount namespace after every start.
+ * /system/etc/security/cacerts stays untouched on purpose: Chromium counts a CA found there as
+ * a public one, and since WebView 126 refuses public certificates for "localhost"
+ * (net/cert/cert_verify_proc.cc, ERR_CERT_NON_UNIQUE_NAME).
+ */
+function trustCaInApp(pid) {
+  sh(`set -e
+    if [ -d ${APEX_CAS} ]; then nsenter --mount=/proc/${pid}/ns/mnt -- /system/bin/mount -o bind ${PROBE_CAS} ${APEX_CAS}; S=${APEX_CAS}; else S=/system/etc/security/cacerts; fi
+    ls /proc/${pid}/root$S/${caFile}`); // throws if the app cannot see the CA
 }
 
 function install(apk) {
@@ -78,30 +94,67 @@ function install(apk) {
 async function openApp() {
   sh(`am force-stop ${APP}`);
   sh(`am start -W -n ${APP}/.MainActivity`);
+  const pid = await until('the app process', 60_000, () => sh(`pidof ${APP}`).split(/\s+/)[0]);
+  trustCaInApp(pid);
   const page = await until('the app page', 120_000, async () => {
-    const pid = sh(`pidof ${APP}`).split(/\s+/)[0];
-    if (!pid) return null;
     adb('forward', 'tcp:19222', `localabstract:webview_devtools_remote_${pid}`);
     const list = await (await fetch('http://127.0.0.1:19222/json', { signal: AbortSignal.timeout(5000) })).json();
     return list.find((t) => t.type === 'page' && t.url.startsWith('https://localhost'));
   });
   const ws = new WebSocket(`ws://127.0.0.1:19222/devtools/page/${page.id}`);
-  await new Promise((ok, bad) => { ws.onopen = ok; ws.onerror = () => bad(new Error('DevTools refused the connection')); });
-  let id = 0;
+  await new Promise((ok, bad) => { ws.onopen = ok; ws.onerror = () => bad(new NoAnswer('DevTools refused the connection')); });
+  let id = 0, netError = null;
   const pending = new Map();
-  ws.onmessage = (e) => { const m = JSON.parse(e.data); pending.get(m.id)?.(m); pending.delete(m.id); };
-  const evaluate = (expression) => new Promise((ok, bad) => {
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.method === 'Log.entryAdded') netError = m.params.entry.text.match(/net::ERR_\w+/)?.[0] ?? netError;
+    pending.get(m.id)?.(m);
+    pending.delete(m.id);
+  };
+  const send = (method, params, ms) => new Promise((ok, bad) => {
     const n = ++id;
-    const timer = setTimeout(() => bad(new Error('no answer from the page')), 45_000);
+    const timer = setTimeout(() => bad(new NoAnswer('no answer from the page')), ms);
     pending.set(n, (m) => {
       clearTimeout(timer);
       if (m.error || m.result.exceptionDetails) bad(new Error(JSON.stringify(m.error || m.result.exceptionDetails)));
-      else ok(m.result.result.value);
+      else ok(m.result.result?.value);
     });
-    ws.send(JSON.stringify({ id: n, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }));
+    ws.send(JSON.stringify({ id: n, method, params }));
   });
-  await until('the Capacitor bridge', 60_000, () => evaluate("!!(window.Capacitor && Capacitor.nativePromise && document.readyState === 'complete')"));
-  return { evaluate, close: () => ws.close() };
+  const evaluate = (expression, ms = 45_000) => send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, ms);
+  const app = {
+    evaluate,
+    close: () => ws.close(),
+    /** The last network error the WebView logged since the previous call, or null. */
+    takeNetError: () => { const e = netError; netError = null; return e; },
+  };
+  try {
+    await until('the Capacitor bridge', 60_000, () => evaluate("!!(window.Capacitor && Capacitor.nativePromise && document.readyState === 'complete')", 10_000));
+    await send('Log.enable', {}, 10_000);
+  } catch (e) {
+    app.close();
+    throw e;
+  }
+  return app;
+}
+
+/**
+ * Open the app and run fn on it. A page that stops answering happens on a busy CI emulator, so
+ * that alone gets a fresh start of the app, twice. Results (groups, refusals) are never retried.
+ */
+async function withApp(fn) {
+  for (let attempt = 1; ; attempt++) {
+    let app;
+    try {
+      app = await openApp();
+      return await fn(app);
+    } catch (e) {
+      if (!(e instanceof NoAnswer) || attempt === 3) throw e;
+      console.log(`${e.message}: starting the app again (attempt ${attempt} of 3 failed)`);
+    } finally {
+      app?.close();
+    }
+  }
 }
 
 const native = (plugin, method, options) => `Capacitor.nativePromise(${JSON.stringify(plugin)}, ${JSON.stringify(method)}, ${JSON.stringify(options)})`;
@@ -129,7 +182,7 @@ function report(text) {
 }
 
 /** Make every kind of connection to every server; print the table; return what is wrong. */
-async function measure({ evaluate }, servers, anyGroup) {
+async function measure({ evaluate, takeNetError }, servers, anyGroup) {
   const rows = [], bad = [];
   const chrome = Number((await evaluate('navigator.userAgent')).match(/Chrome\/(\d+)/)?.[1] || 0);
   const api = Number(sh('getprop ro.build.version.sdk'));
@@ -138,20 +191,26 @@ async function measure({ evaluate }, servers, anyGroup) {
   for (const [path, js] of Object.entries(PATHS)) {
     for (const [name, server] of Object.entries(servers)) {
       const before = server.records.length;
-      const outcome = await evaluate(js(server.port));
+      takeNetError();
+      let outcome = await evaluate(js(server.port));
+      // WebSocket itself only ever says "close 1006"; the reason is in the WebView's log.
+      const why = path === 'WebSocket' && outcome !== 'ok' && takeNetError();
+      if (why) outcome += ` ${why}`;
       const seen = server.records.slice(before);
       const last = seen.at(-1);
       rows.push([path, name, last?.group ?? '-', last?.tls ?? '-', outcome.replace(/[\s|]+/g, ' ').slice(0, 120)]);
-      const fail = (why) => bad.push(`${path}, ${name} server: ${why}`);
+      const fail = (what) => bad.push(`${path}, ${name} server: ${what}`);
       if (!last) { fail('the app never connected'); continue; }
       if (name === 'unknown CA' || name === 'wrong host') {
         if (outcome === 'ok') fail('a bad certificate was ACCEPTED');
         continue;
       }
       if (outcome !== 'ok') { fail(outcome); continue; }
+      // Below, only what this build decides. Android's own client is used by older releases, and
+      // by this one before Android 8; up to Android 9 it sends no SNI for the name "localhost".
+      if (anyGroup || (path === 'native HTTP' && api < NATIVE_HYBRID_SINCE_API)) continue;
       if (last.sni !== 'localhost') fail(`SNI was ${last.sni}`);
-      if (anyGroup || name !== 'hybrid') continue;
-      if (path === 'WebSocket' ? chrome < WEBVIEW_HYBRID_SINCE : api < NATIVE_HYBRID_SINCE_API) continue;
+      if (name !== 'hybrid' || (path === 'WebSocket' && chrome < WEBVIEW_HYBRID_SINCE)) continue;
       if (seen.some((c) => c.group !== HYBRID)) fail(`negotiated ${seen.map((c) => c.group)} instead of ${HYBRID}`);
     }
   }
@@ -163,7 +222,6 @@ async function measure({ evaluate }, servers, anyGroup) {
 
 const dir = mkdtempSync(join(tmpdir(), 'tls-probe-'));
 const servers = {};
-let app;
 try {
   const certs = makeCerts(dir);
   servers.hybrid = await startServer({ ...certs.trusted, groups: `${HYBRID}:X25519:P-256` });
@@ -175,29 +233,29 @@ try {
 
   if (args['upgrade-from']) {
     install(args['upgrade-from']);
-    app = await openApp();
-    await measure(app, servers, true);
-    await app.evaluate(native('SecureStorage', 'internalSetItem', { prefixedKey: 'tls-probe', data: SAVED }) + '.then(function () { return 1; })');
-    await app.evaluate(native('Preferences', 'set', { key: 'tls-probe', value: SAVED }) + '.then(function () { return 1; })');
-    await sleep(3000); // both plugins write to disk asynchronously
-    app.close();
+    await withApp((app) => measure(app, servers, true));
+    await withApp(async ({ evaluate }) => {
+      await evaluate(native('SecureStorage', 'internalSetItem', { prefixedKey: 'tls-probe', data: SAVED }) + '.then(function () { return 1; })');
+      await evaluate(native('Preferences', 'set', { key: 'tls-probe', value: SAVED }) + '.then(function () { return 1; })');
+      await sleep(3000); // both plugins write to disk asynchronously
+    });
   }
   install(args.apk);
-  app = await openApp();
   if (args['upgrade-from']) {
-    const secure = await app.evaluate(native('SecureStorage', 'internalGetItem', { prefixedKey: 'tls-probe' }) + '.then(function (r) { return r.data; })');
-    const prefs = await app.evaluate(native('Preferences', 'get', { key: 'tls-probe' }) + '.then(function (r) { return r.value; })');
-    const kept = secure === SAVED && prefs === SAVED;
+    const kept = await withApp(async ({ evaluate }) => {
+      const secure = await evaluate(native('SecureStorage', 'internalGetItem', { prefixedKey: 'tls-probe' }) + '.then(function (r) { return r.data; })');
+      const prefs = await evaluate(native('Preferences', 'get', { key: 'tls-probe' }) + '.then(function (r) { return r.value; })');
+      return secure === SAVED && prefs === SAVED;
+    });
     report(`In-place update keeps secure storage and preferences: ${kept}\n`);
     if (!kept) failures.push('values saved by the previous release did not survive the update');
   }
-  failures.push(...await measure(app, servers, args.measure));
+  failures.push(...await withApp((app) => measure(app, servers, args.measure)));
 } catch (e) {
   // Tag-filtered, so nothing but crashes and our own fallback warning is printed.
   try { console.error(adb('logcat', '-d', '-t', '200', 'AndroidRuntime:E', 'KeeperApp:W', 'chromium:E', '*:S')); } catch { /* no device */ }
   throw e;
 } finally {
-  app?.close();
   for (const s of Object.values(servers)) s.close();
   rmSync(dir, { recursive: true, force: true });
 }
